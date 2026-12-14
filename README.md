@@ -1,5 +1,7 @@
 # rights-preflight
 
+[![PyPI](https://img.shields.io/pypi/v/rights-preflight)](https://pypi.org/project/rights-preflight/)
+
 A rights gate for creative projects. It lists every font, image, audio, video and 3D file in a folder,
 finds files with missing or conflicting licenses, and writes a ready-to-ship `CREDITS.md`.
 It runs locally or in CI. Python standard library only, no dependencies.
