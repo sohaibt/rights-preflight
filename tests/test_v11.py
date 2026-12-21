@@ -227,6 +227,29 @@ class StreamingScanTest(unittest.TestCase):
         self.assertEqual(f["rights"]["license_id"], "CC-BY-ND")
         self.assertEqual(check([f]), [])
 
+    def test_licenses_only_rights_json_and_custom_precedence(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        Path(tmp, "art.png").write_bytes(png_with(b"iTXt", itxt(XMP, compressed=True)))
+        Path(tmp, "art.png.rights.json").write_text(json.dumps({
+            "license": "Studio Non-Commercial",
+            "author": "Studio",
+            "source": "https://example.com/studio",
+        }))
+        Path(tmp, "rights.json").write_text(json.dumps({
+            "licenses": {
+                "Studio-NC": {
+                    "name": "Studio Non-Commercial",
+                    "commercial": False,
+                    "attribution": True,
+                }
+            }
+        }))
+        (f,) = scan(tmp)
+        self.assertEqual(f["rights"]["license_id"], "Studio-NC")
+        self.assertEqual(check([f], commercial=False), [])
+        self.assertEqual([p["code"] for p in check([f], commercial=True)], ["non-commercial"])
+
 
 if __name__ == "__main__":
     unittest.main()

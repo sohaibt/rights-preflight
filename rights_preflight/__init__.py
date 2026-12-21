@@ -70,12 +70,14 @@ def resolve_license(raw, extra_licenses=None):
     hit = _IDS.get(_key(raw))
     if hit:
         return hit
+    ids, aliases = _custom_index(extra_licenses)
+    hit = ids.get(_key(raw)) or aliases.get(raw.strip().lower())
+    if hit:
+        return hit
     for pat, lid in _PATTERNS:
         if re.search(pat, raw, re.I):
             return lid
-    ids, aliases = _custom_index(extra_licenses)
-    hit = ids.get(_key(raw)) or aliases.get(raw.strip().lower())
-    return hit
+    return None
 
 
 MEDIA_TYPES = {
@@ -318,15 +320,16 @@ def _first_license(*candidates, extra_licenses=None):
     return cands[0] if cands else None
 
 
-def embedded_rights(kind, data):
+def embedded_rights(kind, data, extra_licenses=None):
     if kind == "font":
         n = read_font_names(data)
-        return {"license": _first_license(n.get(14), n.get(13)),
+        return {"license": _first_license(n.get(14), n.get(13), extra_licenses=extra_licenses),
                 "author": n.get(9) or n.get(8) or n.get(0),
                 "source": n.get(11) or n.get(12)}
     if kind == "image":
         x = read_xmp(data)
-        return {"license": _first_license(x.get("cc_license"), x.get("web_statement"), x.get("rights"), x.get("usage_terms")),
+        return {"license": _first_license(x.get("cc_license"), x.get("web_statement"), x.get("rights"), x.get("usage_terms"),
+                                          extra_licenses=extra_licenses),
                 "author": x.get("creator"),
                 "source": x.get("cc_attribution_url")}
     return {}
@@ -378,10 +381,16 @@ def load_config(root):
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
         if isinstance(cfg, dict):
-            rules = cfg["rules"]
+            if "rules" not in cfg and "licenses" not in cfg:
+                raise KeyError("rules")
+            rules = cfg.get("rules", [])
+            if not isinstance(rules, list):
+                raise TypeError
             licenses = _validate_licenses(cfg.get("licenses"), path)
-        else:
+        elif isinstance(cfg, list):
             rules, licenses = cfg, {}
+        else:
+            raise TypeError
         if not all(isinstance(r, dict) and isinstance(r.get("glob"), str) for r in rules):
             raise TypeError
         return {"rules": rules, "licenses": licenses}
@@ -430,7 +439,7 @@ def scan(root):
             entry = {"path": rel, "type": kind, "size": size, "sha256": digest}
             if kind == "font":
                 with open(full, "rb") as fh:
-                    emb = embedded_rights("font", fh.read())
+                    emb = embedded_rights("font", fh.read(), extra)
             elif kind == "image":
                 emb = _image_rights(full, extra)
             else:
