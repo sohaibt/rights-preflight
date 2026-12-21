@@ -55,7 +55,9 @@ For each field (`license`, `author`, `source`) the first source that has a value
 
 3. **Embedded metadata**: the font `name` table (license URL, license text, designer, vendor URL)
    for TTF/OTF/TTC/WOFF, and XMP (`cc:license`, `xmpRights:WebStatement`, `dc:rights`,
-   `dc:creator`, `cc:attributionURL`) in images.
+   `dc:creator`, `cc:attributionURL`) in images. PNG XMP is read from uncompressed `iTXt` and from
+   compressed `iTXt` / `zTXt` packets. `scan` hashes every file in chunks and only loads metadata
+   for fonts and images.
 
 `scan` records where each field came from (`rights_from`) in the manifest.
 
@@ -76,7 +78,27 @@ For each field (`license`, `author`, `source`) the first source that has a value
 
 IDs are matched case-insensitively, version suffixes are ignored (`CC BY 4.0`, `OFL-1.1`, `Apache 2.0`),
 and license URLs and common license names are recognised. "Attribution required" means `check` fails
-unless both `author` and `source` are set. Anything else, like CC-BY-ND, is reported as `unknown-license`.
+unless both `author` and `source` are set.
+
+Custom licenses can be added in `rights.json` without changing the built-in table:
+
+```json
+{
+  "licenses": {
+    "CC-BY-ND": {
+      "name": "Creative Commons Attribution-NoDerivatives 4.0",
+      "url": "https://creativecommons.org/licenses/by-nd/4.0/",
+      "attribution": true,
+      "commercial": true,
+      "aliases": ["CC BY-ND 4.0", "https://creativecommons.org/licenses/by-nd/4.0/"]
+    }
+  },
+  "rules": []
+}
+```
+
+`scan` attaches the custom definition to matching files, so `check` and `credits` recognise it on the
+usual two-step path. Unknown IDs that are not built-in or custom are still reported as `unknown-license`.
 
 ### Checks
 

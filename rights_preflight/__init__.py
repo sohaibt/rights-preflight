@@ -47,7 +47,23 @@ _PATTERNS = [
 ]
 
 
-def resolve_license(raw):
+def _custom_index(extra_licenses):
+    ids, aliases = {}, {}
+    if not extra_licenses:
+        return ids, aliases
+    for lid, spec in extra_licenses.items():
+        ids[_key(lid)] = lid
+        aliases[lid.strip().lower()] = lid
+        aliases[spec.get("url", "").strip().lower()] = lid
+        aliases[spec.get("name", "").strip().lower()] = lid
+        for alias in spec.get("aliases") or []:
+            aliases[alias.strip().lower()] = lid
+            ids[_key(alias)] = lid
+    aliases.pop("", None)
+    return ids, aliases
+
+
+def resolve_license(raw, extra_licenses=None):
     """Map a license ID, alias, name or URL to a LICENSES key, or None if unknown."""
     if not raw or not raw.strip():
         return None
@@ -57,7 +73,9 @@ def resolve_license(raw):
     for pat, lid in _PATTERNS:
         if re.search(pat, raw, re.I):
             return lid
-    return None
+    ids, aliases = _custom_index(extra_licenses)
+    hit = ids.get(_key(raw)) or aliases.get(raw.strip().lower())
+    return hit
 
 
 MEDIA_TYPES = {
@@ -124,10 +142,86 @@ _NS = {
 _RDF_RES = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}resource"
 
 
-def read_xmp(data):
-    """Return rights fields from the first uncompressed XMP packet in the bytes; {} if none."""
-    m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", data, re.S)
-    if not m or b"<!DOCTYPE" in m.group(0) or b"<!ENTITY" in m.group(0):
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_XMP_KEY = b"XML:com.adobe.xmp"
+_XMP_MAX = 4 * 1024 * 1024
+_HASH_CHUNK = 64 * 1024
+_META_CAP = 8 * 1024 * 1024
+_META_OVERLAP = 64 * 1024
+
+
+def _inflate_xmp(payload):
+    """zlib-decompress an XMP payload with a 4 MiB cap. None on bomb or corrupt data."""
+    try:
+        dec = zlib.decompressobj()
+        out = dec.decompress(payload, _XMP_MAX + 1)
+        if dec.unconsumed_tail or len(out) > _XMP_MAX:
+            return None
+        flushed = dec.flush()
+        if len(out) + len(flushed) > _XMP_MAX:
+            return None
+        return out + flushed
+    except zlib.error:
+        return None
+
+
+def _png_chunk_xmp(ctype, data):
+    """Extract an XMP packet from iTXt/zTXt chunk bytes, or None."""
+    if ctype == b"iTXt":
+        nul = data.find(b"\x00")
+        if nul < 0 or data[:nul] != _XMP_KEY or nul + 2 >= len(data):
+            return None
+        flag, method = data[nul + 1], data[nul + 2]
+        rest = data[nul + 3:]
+        lang = rest.find(b"\x00")
+        if lang < 0:
+            return None
+        rest = rest[lang + 1:]
+        trans = rest.find(b"\x00")
+        if trans < 0:
+            return None
+        text = rest[trans + 1:]
+        if flag == 0:
+            return text
+        if flag == 1 and method == 0:
+            return _inflate_xmp(text)
+        return None
+    if ctype == b"zTXt":
+        nul = data.find(b"\x00")
+        if nul < 0 or data[:nul] != _XMP_KEY or nul + 1 >= len(data):
+            return None
+        if data[nul + 1] != 0:
+            return None
+        return _inflate_xmp(data[nul + 2:])
+    return None
+
+
+def _png_xmp_packet_from_bytes(data):
+    if data[:8] != _PNG_SIG:
+        return None
+    i, n = 8, len(data)
+    while i + 8 <= n:
+        length, ctype = struct.unpack(">I4s", data[i:i + 8])
+        i += 8
+        if i + length + 4 > n:
+            break
+        chunk = data[i:i + length]
+        i += length + 4
+        packet = _png_chunk_xmp(ctype, chunk)
+        if packet:
+            return packet
+        if ctype == b"IEND":
+            break
+    return None
+
+
+def _parse_xmp_packet(packet):
+    if not packet or b"<!DOCTYPE" in packet or b"<!ENTITY" in packet:
+        return {}
+    m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", packet, re.S)
+    if not m:
+        return {}
+    if b"<!DOCTYPE" in m.group(0) or b"<!ENTITY" in m.group(0):
         return {}
     try:
         tree = ET.fromstring(m.group(0))
@@ -146,11 +240,80 @@ def read_xmp(data):
     return out
 
 
-def _first_license(*candidates):
+def read_xmp(data):
+    """Return rights fields from the first XMP packet in the bytes; {} if none."""
+    packet = _png_xmp_packet_from_bytes(data)
+    if packet:
+        parsed = _parse_xmp_packet(packet)
+        if parsed:
+            return parsed
+    m = re.search(rb"<x:xmpmeta.*?</x:xmpmeta>", data, re.S)
+    if not m:
+        return {}
+    return _parse_xmp_packet(m.group(0))
+
+
+def _stream_png_xmp(fh):
+    """Read PNG XMP by seeking past IDAT and non-XMP chunks. Never buffers pixel data."""
+    if fh.read(8) != _PNG_SIG:
+        return None
+    while True:
+        hdr = fh.read(8)
+        if len(hdr) < 8:
+            return None
+        length, ctype = struct.unpack(">I4s", hdr)
+        if ctype in (b"iTXt", b"zTXt"):
+            if length > _META_CAP:
+                fh.seek(length + 4, os.SEEK_CUR)
+                continue
+            chunk = fh.read(length)
+            fh.seek(4, os.SEEK_CUR)
+            packet = _png_chunk_xmp(ctype, chunk)
+            if packet:
+                return packet
+        else:
+            fh.seek(length + 4, os.SEEK_CUR)
+        if ctype == b"IEND":
+            return None
+
+
+def _stream_image_xmp(path):
+    with open(path, "rb") as fh:
+        head = fh.read(8)
+        fh.seek(0)
+        if head == _PNG_SIG:
+            packet = _stream_png_xmp(fh)
+            return _parse_xmp_packet(packet) if packet else {}
+        buf, total = b"", 0
+        while total < _META_CAP:
+            chunk = fh.read(_HASH_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            buf = buf[-_META_OVERLAP:] + chunk if buf else chunk
+            parsed = read_xmp(buf)
+            if parsed:
+                return parsed
+        return read_xmp(buf) if buf else {}
+
+
+def _hash_file(path):
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(_HASH_CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def _first_license(*candidates, extra_licenses=None):
     """First candidate that resolves to a known license, else the first non-empty one (reported as unknown)."""
     cands = [c for c in candidates if c]
     for c in cands:
-        if resolve_license(c):
+        if resolve_license(c, extra_licenses):
             return c
     return cands[0] if cands else None
 
@@ -169,19 +332,69 @@ def embedded_rights(kind, data):
     return {}
 
 
-def load_rules(root):
+def _image_rights(path, extra_licenses=None):
+    x = _stream_image_xmp(path)
+    return {"license": _first_license(x.get("cc_license"), x.get("web_statement"), x.get("rights"), x.get("usage_terms"),
+                                     extra_licenses=extra_licenses),
+            "author": x.get("creator"),
+            "source": x.get("cc_attribution_url")}
+
+
+def _validate_licenses(raw, path):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(path + ": licenses must be an object of license ID definitions")
+    out = {}
+    for lid, spec in raw.items():
+        if not isinstance(lid, str) or not lid.strip():
+            raise ValueError(path + ": license IDs must be non-empty strings")
+        if spec is None:
+            spec = {}
+        if not isinstance(spec, dict):
+            raise ValueError(path + ": license " + lid + " must be an object")
+        name = spec["name"] if "name" in spec else lid
+        url = spec["url"] if "url" in spec else ""
+        attribution = spec["attribution"] if "attribution" in spec else True
+        commercial = spec["commercial"] if "commercial" in spec else True
+        aliases = spec["aliases"] if "aliases" in spec else []
+        if not isinstance(name, str) or not isinstance(url, str):
+            raise ValueError(path + ": license " + lid + " name and url must be strings")
+        if not isinstance(attribution, bool) or not isinstance(commercial, bool):
+            raise ValueError(path + ": license " + lid + " attribution and commercial must be booleans")
+        if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
+            raise ValueError(path + ": license " + lid + " aliases must be a list of strings")
+        out[lid] = {"name": name, "url": url, "attribution": attribution,
+                    "commercial": commercial, "aliases": list(aliases)}
+    return out
+
+
+def load_config(root):
+    """Return {"rules": [...], "licenses": {...}} from rights.json. Missing file -> empty config."""
     path = os.path.join(root, "rights.json")
     if not os.path.exists(path):
-        return []
+        return {"rules": [], "licenses": {}}
     try:
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
-        rules = cfg["rules"] if isinstance(cfg, dict) else cfg
+        if isinstance(cfg, dict):
+            rules = cfg["rules"]
+            licenses = _validate_licenses(cfg.get("licenses"), path)
+        else:
+            rules, licenses = cfg, {}
         if not all(isinstance(r, dict) and isinstance(r.get("glob"), str) for r in rules):
             raise TypeError
-        return rules
-    except (ValueError, KeyError, TypeError):
+        return {"rules": rules, "licenses": licenses}
+    except ValueError as e:
+        if str(e).startswith(path):
+            raise
         raise ValueError(path + ": expected an object with a rules list of glob/license/author/source entries")
+    except (KeyError, TypeError):
+        raise ValueError(path + ": expected an object with a rules list of glob/license/author/source entries")
+
+
+def load_rules(root):
+    return load_config(root)["rules"]
 
 
 def _rule_for(rel, rules):
@@ -202,7 +415,8 @@ def _read_sidecar(path):
 
 def scan(root):
     """List media files under root with type, size, sha256 and resolved rights."""
-    rules = load_rules(root)
+    cfg = load_config(root)
+    rules, extra = cfg["rules"], cfg["licenses"]
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS)
@@ -212,11 +426,15 @@ def scan(root):
                 continue
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
-            # ponytail: reads each file fully (hash + metadata); stream if multi-GB videos hurt.
-            with open(full, "rb") as f:
-                data = f.read()
-            entry = {"path": rel, "type": kind, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-            emb = embedded_rights(kind, data)
+            size, digest = _hash_file(full)
+            entry = {"path": rel, "type": kind, "size": size, "sha256": digest}
+            if kind == "font":
+                with open(full, "rb") as fh:
+                    emb = embedded_rights("font", fh.read())
+            elif kind == "image":
+                emb = _image_rights(full, extra)
+            else:
+                emb = {}
             side, errors = {}, []
             if os.path.exists(full + SIDECAR):
                 try:
@@ -232,8 +450,11 @@ def scan(root):
                     if isinstance(val, str) and val.strip():
                         rights[field], origin[field] = val.strip(), label
                         break
-            rights["license_id"] = resolve_license(rights["license"])
+            rights["license_id"] = resolve_license(rights["license"], extra)
             entry["rights"], entry["rights_from"] = rights, origin
+            lid = rights["license_id"]
+            if lid and lid in extra:
+                entry["license_def"] = extra[lid]
             if errors:
                 entry["errors"] = errors
             out.append(entry)
@@ -246,7 +467,17 @@ def write_manifest(files, path):
         f.write("\n")
 
 
-def check(files, commercial=False):
+def _license_info(lid, entry=None, extra_licenses=None):
+    if lid in LICENSES:
+        return LICENSES[lid]
+    if extra_licenses and lid in extra_licenses:
+        return extra_licenses[lid]
+    if entry and entry.get("license_def") and entry["rights"].get("license_id") == lid:
+        return entry["license_def"]
+    return None
+
+
+def check(files, commercial=False, extra_licenses=None):
     """Return a list of problems: dicts with path, code and message. Empty list means ship it."""
     problems = []
 
@@ -261,10 +492,10 @@ def check(files, commercial=False):
         if not r["license"]:
             add(f, "missing-license", "no license in sidecar, rights.json or embedded metadata")
             continue
-        if not lid:
+        lic = _license_info(lid, f, extra_licenses) if lid else None
+        if not lid or not lic:
             add(f, "unknown-license", "unknown license: " + r["license"])
             continue
-        lic = LICENSES[lid]
         if lic["attribution"]:
             for field in ("author", "source"):
                 if not r[field]:
@@ -274,17 +505,24 @@ def check(files, commercial=False):
     return problems
 
 
-def credits_markdown(files):
+def credits_markdown(files, extra_licenses=None):
     """CREDITS.md text: one section per license (table order), unresolved files last."""
     groups = {}
+    custom = dict(extra_licenses or {})
     for f in files:
-        groups.setdefault(f["rights"]["license_id"], []).append(f)
+        lid = f["rights"]["license_id"]
+        groups.setdefault(lid, []).append(f)
+        if lid and lid not in LICENSES and f.get("license_def"):
+            custom.setdefault(lid, f["license_def"])
     out = ["# Credits", "", "Generated by rights-preflight. Grouped by license.", ""]
-    for lid in [*LICENSES, None]:
+    order = list(LICENSES) + [lid for lid in custom if lid not in LICENSES] + [None]
+    for lid in order:
         if lid not in groups:
             continue
         if lid:
-            lic = LICENSES[lid]
+            lic = _license_info(lid, groups[lid][0], custom)
+            if not lic:
+                continue
             out += ["## %s (%s)" % (lic["name"], lid), ""]
             if lic["url"]:
                 out += ["License: " + lic["url"], ""]
@@ -298,6 +536,17 @@ def credits_markdown(files):
             if r["source"]:
                 line += ", source: " + r["source"]
             if not lid and r["license"]:
+                line += " (license: %s)" % r["license"]
+            out.append(line)
+        out.append("")
+    # Custom IDs that check() could not resolve still land in the unknown group via lid None only.
+    leftover = [lid for lid in groups if lid not in order and lid is not None]
+    for lid in leftover:
+        out += ["## Unknown or missing license", ""] if "## Unknown or missing license" not in out else []
+        for f in groups[lid]:
+            r = f["rights"]
+            line = "- `%s`" % f["path"]
+            if r["license"]:
                 line += " (license: %s)" % r["license"]
             out.append(line)
         out.append("")
